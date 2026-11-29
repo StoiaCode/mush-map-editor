@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MUSH Mapper bridge
 // @namespace    stoia.red
-// @version      1.7.6
+// @version      1.7.7
 // @description  Links MUSH Mapper to the Philadelphia by Night client: the map follows your position, and routes can be walked for you.
 // @match        https://map.stoia.red/*
 // @match        http://localhost/*
@@ -45,6 +45,8 @@
 //                (then that, not the visit, says which names are one character).
 //                {seq, kind:'groom', g}          the game's own data for the room you're in (see pageTap)
 //                {seq, kind:'gchar', g}          the game's data for who's playing: {id, name, alias}
+//                {seq, kind:'groster', g}        your characters (the site's roster request, on /play and the
+//                                                character page): [{id, name, alias, pos: "x,y,z", room, shelved}]
 //   mm_reply   {seq, lines, char}            mapper → client: shown as a local [MAPPER] chat line
 //   mm_relay   {code, api} | null            this browser's PbN tab feeds a mapper on ANOTHER device
 //                                            through the site's relay (server/app.py), instead of a
@@ -60,7 +62,7 @@
   'use strict';
 
   // read from the @version header above, so the two can't drift apart (GM_info needs no @grant)
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.7.6';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.7.7';
   let seqBase = 0;
   const nextSeq = () => (seqBase = Math.max(Date.now(), seqBase + 1));
 
@@ -68,7 +70,7 @@
   // else waits for the page as before. The mapper page is only known by its <meta> once parsed.
   const whenReady = fn => document.readyState === 'loading'
     ? document.addEventListener('DOMContentLoaded', fn, { once: true }) : fn();
-  const tapped = { room: null, char: null, on: null };   // the latest of each; clientRole takes them live
+  const tapped = { room: null, char: null, roster: null, on: null };   // the latest of each; clientRole takes them live
   if (location.hostname === 'philadelphiabynight.net') { tapSocket(); whenReady(clientRole); }
   else whenReady(() => { if (document.querySelector('meta[name="mush-mapper"]')) mapperRole(); });
 
@@ -86,7 +88,7 @@
     // by origin, not e.source: in Firefox the userscript's `window` is a wrapper, never the page's own
     window.addEventListener('message', e => {
       if (e.origin !== location.origin || !e.data || e.data.mmTap !== 1) return;
-      let kind = e.data.ev === 'room' ? 'room' : 'char', d = e.data.d;
+      let kind = e.data.ev === 'room' ? 'room' : e.data.ev === 'roster' ? 'roster' : 'char', d = e.data.d;
       if (e.data.ev === 'names') {
         // a mask put on or dropped: same character, other names
         const c = tapped.char || {};
@@ -134,6 +136,18 @@
     // polling responses carry several packets, separated by \x1e
     const text = t => { if (want(t)) t.split('\x1e').forEach(packet); };
     const isIo = u => /\/socket\.io\//.test(String(u));
+    // the site's list of your characters: only who they are and where they stand
+    const isRoster = u => /\/api\/vtm\/characters\/roster(?:[?#]|$)/.test(String(u));
+    function roster(t) {
+      let o;
+      try { o = JSON.parse(t); } catch (e) { return; }
+      if (!o || !Array.isArray(o.characters)) return;
+      send('roster', o.characters.filter(c => c && c.character_id != null && c.name).map(c => ({
+        id: c.character_id, name: c.name, alias: c.active_alias || null,
+        pos: c.cur_pos && c.cur_pos.x != null ? c.cur_pos.x + ',' + c.cur_pos.y + ',' + c.cur_pos.z : null,
+        room: c.last_room_id != null ? c.last_room_id : null, shelved: !!c.is_shelved,
+      })));
+    }
     const WS = window.WebSocket;
     window.WebSocket = new Proxy(WS, {
       construct(T, args) {
@@ -145,12 +159,15 @@
     const open = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url) {
       if (isIo(url)) this.addEventListener('load', () => { try { text(this.responseText); } catch (e) { /* binary */ } });
+      else if (isRoster(url)) this.addEventListener('load', () => { try { roster(this.responseText); } catch (e) { /* ignore */ } });
       return open.apply(this, arguments);
     };
     const f = window.fetch;
     window.fetch = function (input) {
       const p = f.apply(this, arguments);
-      if (isIo(input && input.url || input)) p.then(r => r.clone().text()).then(text).catch(() => {});
+      const u = input && input.url || input;
+      if (isIo(u)) p.then(r => r.clone().text()).then(text).catch(() => {});
+      else if (isRoster(u)) p.then(r => r.clone().text()).then(roster).catch(() => {});
       return p;
     };
   }
@@ -199,7 +216,7 @@
         else if (ev.kind === 'sys') toPage('sys', { text: ev.text, char, sess, tap });
         else if (ev.kind === 'train') toPage('train', { text: ev.text, char, sess, tap });
         else if (ev.kind === 'gather') toPage('gather', { text: ev.text, char, sess, tap });
-        else if (ev.kind === 'groom' || ev.kind === 'gchar') toPage(ev.kind, { g: ev.g, char, sess, tap });
+        else if (ev.kind === 'groom' || ev.kind === 'gchar' || ev.kind === 'groster') toPage(ev.kind, { g: ev.g, char, sess, tap });
         else toPage('move', { dir: ev.dir, name: ev.name, char, sess, tap });
       }
     });
@@ -496,7 +513,7 @@
     }
     // the game's own data (tapSocket): live while playing, and the latest again for a new visit
     // or a mapper that just turned up
-    const pushTap = (kind, d) => { if (onPlay && isActive()) push({ kind: kind === 'char' ? 'gchar' : 'groom', g: d }); };
+    const pushTap = (kind, d) => { if (onPlay && isActive()) push({ kind: kind === 'char' ? 'gchar' : kind === 'roster' ? 'groster' : 'groom', g: d }); };
     let tapId = null;   // the character the game last said is playing
     function onTap(kind, d) {
       if (kind === 'char' && d && d.id != null && d.id !== tapId) {
@@ -506,6 +523,7 @@
       pushTap(kind, d);
     }
     function pushTapped() {
+      if (tapped.roster) pushTap('roster', tapped.roster);
       if (tapped.char) pushTap('char', tapped.char);
       if (tapped.room) pushTap('room', tapped.room);
     }

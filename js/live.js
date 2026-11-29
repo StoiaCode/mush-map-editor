@@ -242,7 +242,7 @@ function withChar(name, fn) {
   finally { depth--; C = depth ? prev : charState(focus); }
 }
 const alive = c => Date.now() - c.clientAt < CLIENT_STALE_MS;
-const known = () => Object.values(CH).filter(c => c.seenAt || alive(c));
+const known = () => Object.values(CH).filter(c => c.seenAt || c.rosterAt || alive(c));
 // several characters in play: messages say whose they are
 const who = () => known().length > 1 ? `<b>${escapeHtml(C.name || "?")}</b>: ` : "";
 // The map follows this one. Their markers: S.here for the focused character, S.alts for the rest.
@@ -590,6 +590,26 @@ function onGameChar(g, sess) {
   for (const n of [g.alias, g.mask]) if (typeof n === "string" && n && canon(n) !== mine) mergeInto(canon(n), mine);
   if (sess) visitName[sess] = mine;
   saveAliases();
+}
+
+// Your characters, from the site's roster (bridge 1.7.7): their real names and aliases are noted
+// like the game's character data, and the ones not being played right now are shown where the game
+// has them, when the map has a room under that key. Shelved characters are left out.
+function onRoster(list) {
+  if (!Array.isArray(list)) return;
+  let moved = false;
+  for (const c of list) {
+    if (!c || typeof c.name !== "string" || !c.name || c.shelved) continue;
+    onGameChar({ id: c.id, name: c.name, alias: c.alias || null }, null);
+    const st = charState(canon(c.name));
+    st.rosterAt = Date.now();
+    if (alive(st)) continue;   // being played: its own data is newer
+    const r = c.pos ? roomByKey(c.pos) : null;
+    if (r && st.here !== r.id) { st.here = r.id; st.sure = false; moved = true; }
+  }
+  syncMarkers(); saveLive();
+  if (moved) render();
+  updateChip(); refreshLivePanel();
 }
 
 // ---------- Auto-map (hidden: only while the URL has #automap) ----------
@@ -1393,6 +1413,7 @@ function onRelayItem(ev) {
     updateChip(); refreshLivePanel();
     return;
   }
+  if (ev.kind === "groster") { if (S.map) onRoster(ev.g); return; }
   if (["move", "room", "sys", "train", "gather", "goto", "groom", "gchar"].includes(ev.kind))
     handleEvent({ ...ev, type: ev.kind, char: name }, "relay");
 }
@@ -1535,6 +1556,8 @@ window.addEventListener("message", e => {
     queueGameEvent(m);
   } else if (m.type === "goto") {
     handleEvent(m, "direct");
+  } else if (m.type === "groster" && S.map) {
+    onRoster(m.g);
   } else if ((m.type === "groom" || m.type === "gchar") && S.map) {
     handleEvent(m, "direct");   // not through the burst queue: it places you by itself
   }
