@@ -91,7 +91,10 @@ function charState(name) {
     seenAt: 0,          // last game event this session
     via: "direct",      // "direct" (this browser's bridge) or "relay" (another device)
     shown: null,        // the name the journal shows right now, when it's a mask
-    gameSeen: false,    // the game's own room data arrives for this one (bridge 1.7): the side panel isn't read
+    gameSeen: false,    // the game's own room data arrives for this one (bridge 1.7): it places, the panel names exits
+    panel: null,        // the latest side panel snapshot: its exit texts are the exits' names
+    unstepped: null,    // {prev, g, fromId, sure, at}: room data whose step waits for its "You move..." line
+    moveSeen: null,     // {dir, name, at}: a "You move..." line that came before its room data
   };
 }
 
@@ -441,55 +444,90 @@ export function roomByKey(key) { return key ? Object.values(S.map.rooms).find(r 
 function snapOf(g) {
   const grid = {}, exits = {};
   for (const n of g.nb || []) { const d = DIR_KEY[n.dir]; if (d && n.name) grid[d] = n.name; }
-  // walkable exits lead to the room next door on the grid, so it names them; flight exits skip
+  // An exit's name is what its own text says ("Go east to X", side panel). The neighbours only say
+  // which rooms sit around this one: a door can lead somewhere else entirely (into a space), so
+  // they never name an exit. Until the panel for this room is in, exits have no name.
+  const p = panelFor(g);
   for (const e of g.exits || []) {
     const d = DIR_KEY[e.dir];
-    if (d) exits[d] = { name: e.fly ? null : grid[d] || null, locked: !!e.locked, aerial: !!e.fly };
+    if (d) exits[d] = { name: !e.fly && p && p.exits && p.exits[d] ? p.exits[d].name || null : null, locked: !!e.locked, aerial: !!e.fly };
   }
   const image = !g.image ? "" : /^https?:/.test(g.image) ? g.image : CDN + String(g.image).replace(/^\/+/, "");
   return { name: String(g.name || ""), description: String(g.description || ""), image, exits, grid, key: g.key || null, game: g };
 }
+// The panel snapshot that shows this game room: same name and the same rooms around it (two
+// rooms next to each other can share a name, their surroundings differ).
+function panelFor(g) {
+  const p = C.panel;
+  if (!p || norm(p.name) !== norm(g.name)) return null;
+  for (const n of g.nb || []) { const d = DIR_KEY[n.dir]; if (d && p.grid && p.grid[d] && p.grid[d] !== n.name) return null; }
+  return p;
+}
+// The side panel came in (bridge 'room' event). With the game's data it only names the exits:
+// the current room is checked again with them.
+function onPanel(p) {
+  if (!p || typeof p.name !== "string") return;
+  C.panel = p;
+  if (C.game && panelFor(C.game)) onRoom(snapOf(C.game));
+}
+// Room data is read the moment it comes. Which exit it went through is known from an exit walked
+// before (learned ids) or from its "You move <dir> to <name>" line, whichever order the two come
+// in; never guessed from where the rooms sit.
 function onGameRoom(g) {
   if (!g || typeof g.name !== "string") return;
   C.gameSeen = true;
   if (g.day) noteGameNight(g.day);
-  const prev = C.game;
+  const prev = C.game, fromId = C.here, sure = positionSure();
   C.game = g;
-  const dir = prev && g.key && prev.key !== g.key ? stepDir(prev, g.key) : null;
-  if (dir) gameStep(prev, dir, g);
+  C.unstepped = null;
+  const moved = prev && g.key && prev.key !== g.key;
+  let dir = moved ? learnedDir(prev, g.key) : null;
+  const mv = C.moveSeen;
+  C.moveSeen = null;
+  if (moved && !dir && mv && Date.now() - mv.at < 3000 && norm(mv.name) === norm(g.name)) dir = mv.dir;
+  if (dir) gameStep(prev, dir, g, fromId, sure);
+  else if (moved) C.unstepped = { prev, g, fromId, sure, at: Date.now() };
   onRoom(snapOf(g));
 }
-// Which exit of game room `prev` leads to key `to`. Only an exit `prev` really has counts: one whose
-// destination is known to be `to`, or a walkable one pointing that way by the coordinates whose
-// destination isn't known to be anywhere else. Null for anything else (an elevator, a ride, a
-// teleport, logging in): onRoom then finds the room by its key or name, and nothing gets linked.
-function stepDir(prev, to) {
-  const keys = exitKeys(prev);
-  for (const [d, k] of Object.entries(keys)) if (k === to) return d;
-  const a = keyXYZ(prev.key), b = keyXYZ(to);
-  if (!a || !b) return null;
-  const dx = b[0] - a[0], dy = a[1] - b[1], dz = b[2] - a[2];   // map y grows south
-  let d = null;
-  if (!dx && !dy && Math.abs(dz) === 1) d = dz > 0 ? "UP" : "DOWN";
-  else if (!dz && Math.abs(dx) <= 1 && Math.abs(dy) <= 1 && (dx || dy)) d = COMPASS.find(c => VEC[c][0] === dx && VEC[c][1] === dy) || null;
-  const e = d && (prev.exits || []).find(x => DIR_KEY[x.dir] === d);
-  return e && !e.fly && !keys[d] ? d : null;
+// the "You move..." line, with the game's data: names the exit the last room data came through
+function onGameMove(dir, name) {
+  const u = C.unstepped;
+  if (u && C.game === u.g && Date.now() - u.at < 3000 && norm(u.g.name) === norm(name)) {
+    C.unstepped = null;
+    gameStep(u.prev, dir, u.g, u.fromId, u.sure);
+    onRoom(snapOf(u.g));
+  } else if (!u) C.moveSeen = { dir, name, at: Date.now() };
 }
-// A step through exit `dir` of game room `prev` into `g`. A room the map has under g's key is
-// placed exactly by onRoom; otherwise the step is followed on the map like a move line was.
-function gameStep(prev, dir, g) {
+// the exit of game room `prev` already known (walked before) to lead to key `to`
+function learnedDir(prev, to) {
+  for (const [d, k] of Object.entries(exitKeys(prev))) if (k === to) return d;
+  return null;
+}
+// A step through exit `dir` of game room `prev` into `g`, from map room `fromId` (where the map
+// had you; `sure`: and was sure of it). A room the map has under g's key is placed exactly by
+// onRoom (auto-map links the door to it); otherwise the step is followed on the map like a move.
+function gameStep(prev, dir, g, fromId, sure) {
   if (automapOn()) learnExit(prev, dir, g.key);
-  if (roomByKey(g.key)) return;
-  const from = hereRoom();
+  const from = fromId ? S.map.rooms[fromId] : null;
   // only from the room the step really started in: a position left behind (somewhere the map
   // couldn't follow) must never get the new room linked onto it
   if (!from || (from.gk ? from.gk !== prev.key : norm(from.name) !== norm(prev.name))) return;
+  const known = roomByKey(g.key);
+  if (known) {
+    if (automapOn() && sure && !from.exits[dir]) {
+      const ge = (prev.exits || []).find(x => DIR_KEY[x.dir] === dir);
+      linkBoth(from, dir, known, !!(ge && ge.fly));
+      commit();
+    }
+    return;
+  }
   let to = null;
   autoWarned = false;
-  if (automapOn() && positionSure() && !from.exits[dir]) to = autoStep(from, dir, g.name, prev, g);
+  if (automapOn() && sure && !from.exits[dir]) to = autoStep(from, dir, g.name, prev, g);
   if (!to) to = resolveMove(from, dir, g.name);
   if (!to && !autoWarned) toast(`📍 ${who()}Lost: “${escapeHtml(g.name)}” isn't on the map (or not uniquely). Select it and press 📍 I'm here.`);
   place(to ? to.id : null, g.name);
+  if (to) C.sure = true;
 }
 // The game's night ("night-2026-11-12"): gather.js counts hauls per night by it. A var, not a let:
 // gather.js asks while this module is still loading (the two import each other).
@@ -521,15 +559,14 @@ function learnExit(from, dir, toKey) {
   IDS[e.tid] = toKey;
   try { localStorage.setItem(IDS_KEY, JSON.stringify(IDS)); } catch (err) { /* ignore */ }
 }
-// where each of the game room's exits leads, as game keys, when known: for walkable exits the room
-// next door on the grid (the game says so itself), else (flights) the learned ids
+// where each of the game room's exits leads, as game keys: only what walking through it showed
+// (learned ids). The room next door on the grid is NOT where an exit leads: doors go into spaces.
 function exitKeys(g) {
   const out = {};
   for (const e of g.exits || []) {
     const d = DIR_KEY[e.dir];
     if (!d) continue;
-    const nb = !e.fly && (g.nb || []).find(n => DIR_KEY[n.dir] === d);
-    const k = (nb && nb.key) || IDS[e.tid] || null;
+    const k = IDS[e.tid] || null;
     if (k) out[d] = k;
   }
   return out;
@@ -585,7 +622,8 @@ function linkBoth(a, dir, b, fly) {
 let autoWarned = false;   // autoStep explained why it stopped: don't bury that under "Lost"
 function autoStep(from, dir, name, origG, destG) {
   const took = C.snap && C.snap.name === from.name && C.snap.exits ? C.snap.exits[dir] : null;
-  const fly = !!(took && took.aerial);
+  const ge = origG && (origG.exits || []).find(x => DIR_KEY[x.dir] === dir);
+  const fly = ge ? !!ge.fly : !!(took && took.aerial);
   // The game's data for where this step went and where it started (gameStep): the new room's place
   // follows from the two keys, and a room the map has under that key is that room, wherever it is
   // (another space included).
@@ -740,6 +778,7 @@ function autoFill(r, snap) {
 
 function onMove(word, name) {
   const dir = DIR_OF[(word || "").toLowerCase()] || null;
+  if (C.gameSeen && dir) onGameMove(dir, name);
   // with the game's own data (bridge 1.7) the room data has placed you already (gameStep)
   if (dir && positionSure() && !C.gameSeen) noteArrived(hereRoom(), dir, name);
   C.riding = null;
@@ -1513,7 +1552,7 @@ function handleEvent(e, via) {
     if (e.tap) C.gameSeen = true;
     if (typeof e.char === "string" && e.char) C.shown = e.char !== C.name ? e.char : null;
     if (e.type === "move" || e.type === "goto" || !known().some(c => c.name === focus)) setFocus(name);
-    if (e.type === "room") { if (!C.gameSeen) onRoom(e.room); }   // the side panel, before bridge 1.7
+    if (e.type === "room") { if (C.gameSeen) onPanel(e.room); else onRoom(e.room); }   // the side panel
     else if (e.type === "groom") onGameRoom(e.g);
     else if (e.type === "gchar") { /* read above */ }
     else if (e.type === "move") onMove(String(e.dir || ""), String(e.name || ""));
