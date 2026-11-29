@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MUSH Mapper bridge
 // @namespace    stoia.red
-// @version      1.7.5
+// @version      1.7.6
 // @description  Links MUSH Mapper to the Philadelphia by Night client: the map follows your position, and routes can be walked for you.
 // @match        https://map.stoia.red/*
 // @match        http://localhost/*
@@ -60,7 +60,7 @@
   'use strict';
 
   // read from the @version header above, so the two can't drift apart (GM_info needs no @grant)
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.7.5';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.7.6';
   let seqBase = 0;
   const nextSeq = () => (seqBase = Math.max(Date.now(), seqBase + 1));
 
@@ -404,9 +404,11 @@
     let roomToken = 0;
     // A large image can take seconds: after ~1.5s everything else is sent without it, and the
     // image follows in a second snapshot once it has loaded (up to ~8s).
+    // With the game's own data coming (tapSocket) the mapper takes the image from there and only
+    // needs the exit texts: sent as soon as the panel shows the room, without waiting for the image.
     async function reportRoom(expectName) {
       const token = ++roomToken;
-      await tick(100);
+      await tick(tapped.room ? 30 : 100);
       let early = false;
       for (let i = 0; i < 160; i++) {
         if (token !== roomToken) return;
@@ -414,6 +416,7 @@
         if (snap && (!expectName || snap.name === expectName)) {
           const ready = snap.imageReady;
           delete snap.imageReady;
+          if (tapped.room) { push({ kind: 'room', room: { ...snap, image: '' } }); return; }
           if (ready) { push({ kind: 'room', room: snap }); return; }
           if (!early && i >= 30) { early = true; push({ kind: 'room', room: { ...snap, image: '' } }); }
         }
