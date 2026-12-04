@@ -295,9 +295,11 @@ function saveLive() {
 }
 function post(type, data = {}) { window.postMessage({ mm: "page", type, ...data }, location.origin); }
 // to the acting character's MUSH tab, whichever way it's connected
+// The bridge takes them only for the name its journal shows, which is the mask when one is on.
+const tabName = () => C.shown || C.name;
 function sendCmds(cmds) {
-  if (C.via === "relay") relayDown({ kind: "cmd", char: C.name, cmds });
-  else post("send", { cmds, char: C.name });
+  if (C.via === "relay") relayDown({ kind: "cmd", char: tabName(), cmds });
+  else post("send", { cmds, char: tabName() });
 }
 
 // ---------- Position ----------
@@ -1000,8 +1002,8 @@ function trainStep(step, text) {
 // so flight is never picked up silently from the route box's checkbox (/stalk first is on you).
 // Runs for the character whose tab it was typed in, and answers there.
 function reply(...lines) {
-  if (C.via === "relay") relayDown({ kind: "reply", char: C.name, lines });
-  else post("reply", { lines, char: C.name });
+  if (C.via === "relay") relayDown({ kind: "reply", char: tabName(), lines });
+  else post("reply", { lines, char: tabName() });
 }
 // toast HTML → chat text: drop tags, undo escapeHtml/escapeAttr ("Broad &amp; Market" → "Broad & Market")
 const plain = html => String(html).replace(/<[^>]+>/g, "")
