@@ -95,6 +95,7 @@ function charState(name) {
     panel: null,        // the latest side panel snapshot: its exit texts are the exits' names
     unstepped: null,    // {prev, g, fromId, sure, at}: room data whose step waits for its "You move..." line
     moveSeen: null,     // {dir, name, at}: a "You move..." line that came before its room data
+    stepped: null,      // the game room a step just put this one in (onRoom doesn't look elsewhere for it)
   };
 }
 
@@ -356,6 +357,15 @@ function place(id, seenName) {
 export function setHere(id) {
   place(id);
   C.sure = !!C.here;
+  // auto-map: the game's key for the room you're in goes with your pick (a wrong one taken off
+  // whichever room had it, so it stops pulling you there)
+  const r = hereRoom(), key = C.game && C.game.key;
+  if (automapOn() && alive(C) && !C.unstepped && r && key && r.gk !== key) {
+    const had = roomByKey(key);
+    if (had) delete had.gk;
+    r.gk = key;
+    commit();
+  }
 }
 // Switch to the room's space/layer if needed, and re-centre only when it's near the edge,
 // so the map doesn't jerk on every single step.
@@ -404,7 +414,8 @@ function onRoom(snap) {
     // the game says which room this is: exact, whatever the names or the tracking say
     place(keyed.id, snap.name);
     C.sure = true;
-  } else if (!cur || cur.name !== snap.name || (snap.key && cur.gk && cur.gk !== snap.key)) {
+  } else if (!cur || cur.name !== snap.name || (snap.key && cur.gk && cur.gk !== snap.key && !(snap.game && C.stepped === snap.game))) {
+    // (a room the step just led into stays, even with another key on it: that key is the stale one)
     const found = anchor(snap);
     if (found && found !== cur) { place(found.id, snap.name); C.sure = true; }
     // The panel shows another room than the one we think we're in, and no move explains it (a move
@@ -470,7 +481,7 @@ function panelFor(g) {
 function onPanel(p) {
   if (!p || typeof p.name !== "string") return;
   C.panel = p;
-  if (C.game && panelFor(C.game)) onRoom(snapOf(C.game));
+  if (C.game && panelFor(C.game) && !C.unstepped) onRoom(snapOf(C.game));
 }
 // Room data is read the moment it comes. Which exit it went through is known from an exit walked
 // before (learned ids) or from its "You move <dir> to <name>" line, whichever order the two come
@@ -482,13 +493,25 @@ function onGameRoom(g) {
   const prev = C.game, fromId = C.here, sure = positionSure();
   C.game = g;
   C.unstepped = null;
+  C.stepped = null;
   const moved = prev && g.key && prev.key !== g.key;
   let dir = moved ? learnedDir(prev, g.key) : null;
   const mv = C.moveSeen;
   C.moveSeen = null;
   if (moved && !dir && mv && Date.now() - mv.at < 3000 && norm(mv.name) === norm(g.name)) dir = mv.dir;
   if (dir) gameStep(prev, dir, g, fromId, sure);
-  else if (moved) C.unstepped = { prev, g, fromId, sure, at: Date.now() };
+  else if (moved) {
+    // Which exit this was isn't known until its "You move..." line: the room isn't looked for by
+    // name meanwhile (a same-named room elsewhere on the map would be taken for it). Without the
+    // line (a ride, logging in), it's looked for after all.
+    const u = C.unstepped = { prev, g, fromId, sure, at: Date.now() }, name = C.name;
+    setTimeout(() => withChar(name, () => {
+      if (C.unstepped !== u) return;
+      C.unstepped = null;
+      if (C.game === g) onRoom(snapOf(g));
+    }), 3000);
+    return;
+  }
   onRoom(snapOf(g));
 }
 // the "You move..." line, with the game's data: names the exit the last room data came through
@@ -529,7 +552,12 @@ function gameStep(prev, dir, g, fromId, sure) {
   if (!to) to = resolveMove(from, dir, g.name);
   if (!to && !autoWarned) toast(`📍 ${who()}Lost: “${escapeHtml(g.name)}” isn't on the map (or not uniquely). Select it and press 📍 I'm here.`);
   place(to ? to.id : null, g.name);
-  if (to) C.sure = true;
+  if (!to) return;
+  C.sure = true;
+  C.stepped = g;
+  // through the exit the map has for this step, into a room holding another key: the key was
+  // stale (written while the mapper was wrong about where you were). The game's is the right one now.
+  if (automapOn() && to.gk && to.gk !== g.key && from.exits[dir] === to.id) { to.gk = g.key; commit(); }
 }
 // The game's night ("night-2026-11-12"): gather.js counts hauls per night by it. A var, not a let:
 // gather.js asks while this module is still loading (the two import each other).
