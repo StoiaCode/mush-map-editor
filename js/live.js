@@ -329,7 +329,8 @@ function linkedInto(from, dir, name) {
 //   with that name (we were tracking the wrong room) → the mapped exit anyway (its name is
 //   probably just out of date) → lost.
 // the room a step through `dir` leads into by the map itself (its exit, the way back in, the cell
-// next door), when that one has the name; null if the map doesn't say
+// next door), when that one has the name; null if the map doesn't say. Its exit comes first, so a
+// linked neighbour with the name always wins here (see the RULE at gameStep).
 function stepRoom(from, dir, name) {
   if (!from || !dir) return null;
   const want = norm(name);
@@ -542,6 +543,17 @@ function learnedDir(prev, to) {
 // A step through exit `dir` of game room `prev` into `g`, from map room `fromId` (where the map
 // had you; `sure`: and was sure of it). A room the map has under g's key is placed exactly by
 // onRoom (auto-map links the door to it); otherwise the step is followed on the map like a move.
+//
+// RULE, FIRST PRIORITY FOR WHERE A STEP LANDS: when the room you step from is already linked that
+// way to the tile right next to it, and the room on that tile has the name the game gives, THAT
+// room is where you are. Nothing outranks it: not a room elsewhere holding the game's key (that key
+// is stale and moves over, under auto-map), not any other room with the same name, however it got
+// there. Only without such a linked neighbour do keys, the map's other links, the game's neighbours,
+// and auto-map's new rooms decide.
+function adjacentLinked(from, dir, name) {
+  const t = from && dir ? S.map.rooms[from.exits[dir]] : null;
+  return t && t === neighbourCell(from, dir) && norm(t.name) === norm(name) ? t : null;
+}
 function gameStep(prev, dir, g, fromId, sure) {
   if (automapOn()) learnExit(prev, dir, g.key);
   const from = fromId ? S.map.rooms[fromId] : null;
@@ -549,6 +561,17 @@ function gameStep(prev, dir, g, fromId, sure) {
   // couldn't follow) must never get the new room linked onto it
   if (!from || (from.gk ? from.gk !== prev.key : norm(from.name) !== norm(prev.name))) return;
   let known = roomByKey(g.key);
+  const adj = adjacentLinked(from, dir, g.name);   // the RULE above
+  if (adj && adj !== known) {
+    if (automapOn()) {
+      if (known) delete known.gk;
+      adj.gk = g.key;
+      commit();
+    }
+    place(adj.id, g.name);
+    C.sure = true; C.stepped = g;
+    return;
+  }
   // A key on a room the step can't have led to is stale (written while the mapper had you in the
   // wrong place): the room the map has right there, with the name, whose surroundings fit the
   // game's better, is the one. Auto-map moves the key over; otherwise it's just not followed.
