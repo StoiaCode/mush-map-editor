@@ -328,14 +328,23 @@ function linkedInto(from, dir, name) {
 //   (exit not linked this way yet) → a room in that cell with that name → the only room anywhere
 //   with that name (we were tracking the wrong room) → the mapped exit anyway (its name is
 //   probably just out of date) → lost.
+// the room a step through `dir` leads into by the map itself (its exit, the way back in, the cell
+// next door), when that one has the name; null if the map doesn't say
+function stepRoom(from, dir, name) {
+  if (!from || !dir) return null;
+  const want = norm(name);
+  const viaExit = S.map.rooms[from.exits[dir]] || null;
+  if (viaExit && norm(viaExit.name) === want) return viaExit;
+  const back = linkedInto(from, dir, name);
+  if (back) return back;
+  const cell = neighbourCell(from, dir);
+  return cell && norm(cell.name) === want ? cell : null;
+}
 function resolveMove(from, dir, name) {
   const want = norm(name);
   const viaExit = from && dir ? S.map.rooms[from.exits[dir]] || null : null;
-  if (viaExit && norm(viaExit.name) === want) return viaExit;
-  const back = from && dir ? linkedInto(from, dir, name) : null;
-  if (back) return back;
-  const cell = from && dir ? neighbourCell(from, dir) : null;
-  if (cell && norm(cell.name) === want) return cell;
+  const near = stepRoom(from, dir, name);
+  if (near) return near;
   const byName = Object.values(S.map.rooms).filter(r => norm(r.name) === want);
   if (byName.length === 1) return byName[0];
   if (viaExit) return viaExit;
@@ -409,7 +418,9 @@ function onRoom(snap) {
   for (const ex of Object.values(snap.exits || {})) if (ex && ex.aerial) ex.name = null;
   C.snap = snap;
   const cur = hereRoom();
-  const keyed = snap.key ? roomByKey(snap.key) : null;
+  let keyed = snap.key ? roomByKey(snap.key) : null;
+  // the step just put you somewhere else than the room with this key (a stale key, see gameStep)
+  if (keyed && cur && cur !== keyed && snap.game && C.stepped === snap.game) keyed = null;
   if (keyed) {
     // the game says which room this is: exact, whatever the names or the tracking say
     place(keyed.id, snap.name);
@@ -537,7 +548,33 @@ function gameStep(prev, dir, g, fromId, sure) {
   // only from the room the step really started in: a position left behind (somewhere the map
   // couldn't follow) must never get the new room linked onto it
   if (!from || (from.gk ? from.gk !== prev.key : norm(from.name) !== norm(prev.name))) return;
-  const known = roomByKey(g.key);
+  let known = roomByKey(g.key);
+  // A key on a room the step can't have led to is stale (written while the mapper had you in the
+  // wrong place): the room the map has right there, with the name, whose surroundings fit the
+  // game's better, is the one. Auto-map moves the key over; otherwise it's just not followed.
+  // That includes a link the map has to the keyed room, made by the same mistake: then the cell next
+  // door is weighed against it, and the link is moved there.
+  let near = known ? stepRoom(from, dir, g.name) : null;
+  if (near === known) { const cell = neighbourCell(from, dir); near = cell && norm(cell.name) === norm(g.name) ? cell : null; }
+  if (known && near && near !== known) {
+    const grid = snapOf(g).grid;
+    if (gridScore(near, grid) > gridScore(known, grid)) {
+      if (automapOn()) {
+        delete known.gk; near.gk = g.key;
+        if (from.exits[dir] === known.id) {
+          delete from.exits[dir];
+          if (from.exitFly) delete from.exitFly[dir];
+          if (known.exits[OPP[dir]] === from.id) { delete known.exits[OPP[dir]]; if (known.exitFly) delete known.exitFly[OPP[dir]]; }
+          const ge = (prev.exits || []).find(x => DIR_KEY[x.dir] === dir);
+          linkBoth(from, dir, near, !!(ge && ge.fly));
+        }
+        commit();
+      }
+      place(near.id, g.name);
+      C.sure = true; C.stepped = g;
+      return;
+    }
+  }
   if (known) {
     if (automapOn() && sure && !from.exits[dir]) {
       const ge = (prev.exits || []).find(x => DIR_KEY[x.dir] === dir);
