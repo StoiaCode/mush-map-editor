@@ -72,8 +72,12 @@ export function checkRoom(r, snap) {
     for (const d of DIRS) {
       const mapT = r.exits[d] ? S.map.rooms[r.exits[d]] : null;
       const g = exits[d] || null;
-      // auto-map knows (by the game's keys) which room this exit really leads to
-      const real = snap.exitTo && snap.exitTo[d] ? S.map.rooms[snap.exitTo[d]] : null;
+      // auto-map knows (by the game's keys) which room this exit really leads to. Only when the
+      // exit's own text agrees (flights have none): a key on the wrong room (put there while the
+      // mapper had you somewhere else) must never outrank what the exit says. Then the text decides,
+      // below; without the text yet, nothing is said about it.
+      let real = snap.exitTo && snap.exitTo[d] ? S.map.rooms[snap.exitTo[d]] : null;
+      if (real && g && !g.aerial && g.name !== real.name) real = null;
       if (mapT && g && real) {
         if (real.id !== mapT.id) put({ type: "other", roomId: r.id, dir: d, mapTo: mapT.name, game: real.name, toId: real.id });
         const fly = !!(r.exitFly && r.exitFly[d]);

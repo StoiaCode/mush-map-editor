@@ -96,6 +96,7 @@ function charState(name) {
     unstepped: null,    // {prev, g, fromId, sure, at}: room data whose step waits for its "You move..." line
     moveSeen: null,     // {dir, name, at}: a "You move..." line that came before its room data
     stepped: null,      // the game room a step just put this one in (onRoom doesn't look elsewhere for it)
+    guess: false,       // `here` was guessed from the name and the rooms around it: no game key is written onto it
   };
 }
 
@@ -354,6 +355,7 @@ function resolveMove(from, dir, name) {
 // Moves the acting character.
 function place(id, seenName) {
   C.here = id && S.map.rooms[id] ? id : null;
+  C.guess = false;
   if (C.here && L.bridge && alive(C)) recordMove(C.here, C.name);   // history.js
   const r = hereRoom();
   C.seenName = r && seenName && norm(seenName) !== norm(r.name) ? seenName : null;
@@ -429,7 +431,7 @@ function onRoom(snap) {
   } else if (!cur || cur.name !== snap.name || (snap.key && cur.gk && cur.gk !== snap.key && !(snap.game && C.stepped === snap.game))) {
     // (a room the step just led into stays, even with another key on it: that key is the stale one)
     const found = anchor(snap);
-    if (found && found !== cur) { place(found.id, snap.name); C.sure = true; }
+    if (found && found !== cur) { place(found.id, snap.name); C.sure = true; C.guess = true; }
     // The panel shows another room than the one we think we're in, and no move explains it (a move
     // along a mapped exit whose name is out of date sets seenName): we're somewhere else, e.g. a
     // character switch or a teleport. Lost beats mapping and checking from the wrong room.
@@ -438,11 +440,12 @@ function onRoom(snap) {
     // The name agrees. With several rooms of that name, the mini-map has to agree too.
     const twins = Object.values(S.map.rooms).filter(r => r.name === snap.name).length > 1;
     const best = twins ? anchor(snap) : cur;
-    if (best && best !== cur) place(best.id, snap.name);
+    if (best && best !== cur) { place(best.id, snap.name); C.guess = true; }
     if (best) C.sure = true;
   }
   if (!C.sure) return;   // not sure where this is: don't write anything onto the map from it
-  if (automapOn() && snap.key && !C.seenName) {
+  // never from a guess: a key put on the wrong room pulls every later step there
+  if (automapOn() && snap.key && !C.seenName && !C.guess) {
     // sure, and the names agree: this room is that game key from now on
     const r = hereRoom();
     if (r && !r.gk && r.name === snap.name && !roomByKey(snap.key)) { r.gk = snap.key; commit(); }
